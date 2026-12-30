@@ -53,13 +53,17 @@ Tambien puedes cerrar y abrir una nueva terminal.
 
 Empieza a escribir un comando. Si hay coincidencias en tu historial o en archivos del directorio actual, aparecera un panel con sugerencias.
 
+La busqueda de sugerencias no distingue mayusculas y minusculas. Las rutas se buscan por fragmentos continuos en cada nivel: `cd proy/peta` puede sugerir `cd Proyectos/carpeta/`. Esto funciona mientras escribes y al pulsar `Tab`; para `cd` solo se sugieren carpetas. Al aceptar se insertan los nombres reales, con sus mayusculas y el escape necesario para espacios y caracteres especiales.
+
+Las coincidencias exactas aparecen antes que los prefijos y los fragmentos internos. `fileLimit` limita los candidatos en cada nivel, por lo que algunas coincidencias pueden quedar fuera en directorios grandes. El historial y las ramas de Git siguen buscando por prefijo, sin distinguir mayusculas.
+
 Controles principales:
 
 | Tecla | Accion |
 | --- | --- |
 | `Up` / `Down` | Mover la seleccion |
 | `Right` | Aceptar la sugerencia seleccionada |
-| `Ctrl` + `Right` / `Option` + `Right` | Completar la siguiente palabra de la sugerencia seleccionada |
+| `Ctrl` + `Right` / `Option` + `Right` | Completar la siguiente palabra; si el texto escrito no es prefijo de la sugerencia, aceptarla completa |
 | `Enter` | Aceptar la sugerencia o ejecutar el comando |
 | `Tab` | Mostrar completados adicionales |
 | `Esc` | Cerrar el panel |
@@ -74,6 +78,18 @@ cd
 ```
 
 El plugin puede mostrar una vista tipo arbol con carpetas disponibles. Selecciona una carpeta y acepta la sugerencia para completar el comando `cd`.
+
+## Pruebas
+
+Con Zsh y Python 3 disponibles, ejecuta desde el directorio del plugin:
+
+```sh
+zsh -n tree_autosuggestions.plugin.zsh
+zsh -f tests/completion.zsh
+python3 tests/interactive.py
+```
+
+Las pruebas cubren seleccion y aceptacion en una terminal virtual. Si Git esta disponible, tambien comprueban el completado de ramas. En sistemas de archivos que no permiten nombres distintos solo por mayusculas, se omite ese caso concreto.
 
 ## Configuracion
 
@@ -150,7 +166,7 @@ Opciones disponibles:
 | `maxRows` | `8` | Numero maximo de filas visibles en el panel. |
 | `historyLimit` | `100` | Cantidad de comandos recientes que revisa del historial. |
 | `historySuggestionLimit` | `5` | Numero maximo de sugerencias unicas del historial que muestra para el comando escrito. |
-| `fileLimit` | `50` | Limite de archivos/carpetas sugeridos. |
+| `fileLimit` | `50` | Limite de candidatos por nivel de ruta y de sugerencias de archivos, carpetas, comandos o ramas. |
 | `enableTabCompletions` | `true` | Activa o desactiva sugerencias al presionar `Tab`. |
 | `enableCdTree` | `true` | Activa o desactiva la vista tipo arbol para `cd`. |
 | `lsTreeDepth` | `1` | Profundidad de la vista tipo arbol. |

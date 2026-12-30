@@ -279,8 +279,39 @@ _zsh_tree_autosuggest_unique_push() {
 
 _zsh_tree_autosuggest_current_token() {
 	emulate -L zsh
-	local token="${LBUFFER##*[[:space:]]}"
+	local -a tokens
+	local token=''
+
+	# The lexer keeps escaped spaces and quoted strings in the same word.
+	tokens=( ${(z)LBUFFER} )
+	if (( ${#tokens} )); then
+		token="${tokens[-1]}"
+		[[ "$LBUFFER" == *"$token" ]] || token=''
+	fi
 	print -r -- "$token"
+}
+
+_zsh_tree_autosuggest_unquote_token() {
+	emulate -L zsh
+	local token="$1"
+
+	# An unfinished leading quote is normal while typing in an interactive shell.
+	if [[ "$token" == \'* && ( "$token" == \' || "$token" != *\' ) ]]; then
+		token="${token}\'"
+	elif [[ "$token" == \"* && ( "$token" == \" || "$token" != *\" ) ]]; then
+		token="${token}\""
+	fi
+	REPLY="${(Q)token}"
+}
+
+_zsh_tree_autosuggest_quote_path() {
+	emulate -L zsh
+	local value="$1"
+	if [[ "$2" == 1 && "$value" == '~/'* ]]; then
+		REPLY="~/${(q)${value#\~/}}"
+	else
+		REPLY="${(q)value}"
+	fi
 }
 
 _zsh_tree_autosuggest_line_command_name() {
@@ -470,19 +501,19 @@ _zsh_tree_autosuggest_history_candidate() {
 	for stop_prefix in "${ZSH_TREE_AUTOSUGGEST_HISTORY_STOP_PREFIXES[@]}"; do
 		[[ -n "$stop_prefix" ]] || continue
 
-		if [[ "$line" == "$stop_prefix"* ]]; then
-			[[ "$stop_prefix" == "$prefix"* ]] || return 1
+		if [[ "${(L)line}" == "${(L)stop_prefix}"* ]]; then
+			[[ "${(L)stop_prefix}" == "${(L)prefix}"* ]] || return 1
 			REPLY="$stop_prefix"
 			return 0
 		fi
 
-		[[ "$stop_prefix" == "$prefix"* ]] || continue
+		[[ "${(L)stop_prefix}" == "${(L)prefix}"* ]] || continue
 		_zsh_tree_autosuggest_stop_prefix_stem "$stop_prefix" || continue
 		stop_stem="$REPLY"
 		REPLY="$line"
 
 		remainder="${line[$(( $#stop_stem + 1 )),-1]}"
-		if [[ "$line" == "$stop_stem"* && ( -z "$remainder" || "${remainder[1]}" == [[:space:]] ) ]]; then
+		if [[ "${(L)line}" == "${(L)stop_stem}"* && ( -z "$remainder" || "${remainder[1]}" == [[:space:]] ) ]]; then
 			return 1
 		fi
 	done
@@ -507,7 +538,7 @@ _zsh_tree_autosuggest_collect_history() {
 	for (( index=${#history_lines}; index>=1; index-- )); do
 		line="${history_lines[index]}"
 		line="${line#"${line%%[![:space:]]*}"}"
-		[[ "$line" == "$prefix"* && "$line" != "$prefix" ]] || continue
+		[[ "${(L)line}" == "${(L)prefix}"* && "$line" != "$prefix" ]] || continue
 		_zsh_tree_autosuggest_command_is_valid "$line" || continue
 		_zsh_tree_autosuggest_history_candidate "$prefix" "$line" || continue
 		candidate="$REPLY"
@@ -521,49 +552,103 @@ _zsh_tree_autosuggest_collect_history() {
 
 _zsh_tree_autosuggest_collect_files() {
 	emulate -L zsh
-	setopt local_options null_glob
+	setopt local_options null_glob extended_glob
 
-	local token="$(_zsh_tree_autosuggest_current_token)"
-	local dir base before candidate_path name display replacement
-	local -a candidates
-	local -i count=0
-	local -i command_position=0
+	local raw_token="$(_zsh_tree_autosuggest_current_token)"
+	local token before command segment candidate name display escaped
+	local -a segments dirs values next_dirs next_values candidates
+	local -i index dir_index rank last limit="$ZSH_TREE_AUTOSUGGEST_FILE_LIMIT"
+	local -i command_position=0 directories_only=0 tilde_root=0
 
-	[[ -z "$LBUFFER" ]] && return
+	[[ -n "$LBUFFER" ]] || return
+	[[ "$limit" == <-> ]] || limit=50
+	(( limit > 0 )) || return
 
-	if [[ "$token" == */* ]]; then
-		dir="${token:h}"
-		base="${token:t}"
-		[[ -z "$dir" ]] && dir="/"
+	before="${LBUFFER[1,$(( $#LBUFFER - $#raw_token ))]}"
+	if [[ -z "$before" ]]; then
+		command_position=1
 	else
-		dir="."
-		base="$token"
+		_zsh_tree_autosuggest_line_command_name "$before" || return
+		command="$REPLY"
+		_zsh_tree_autosuggest_command_is_valid "$before" || return
+		[[ "$command" == cd ]] && directories_only=1
 	fi
 
-	[[ -d "$dir" ]] || return
+	_zsh_tree_autosuggest_unquote_token "$raw_token"
+	token="$REPLY"
+	# Options, substitutions and shell operators are not filesystem paths.
+	[[ "$token" == -* || "$token" == *'$('* || "$token" == *'`'* || "$token" == *$'\n'* ]] && return
 
-	candidates=( "$dir"/*(N) "$dir"/.*(N) )
-	before="${LBUFFER[1,$(( $#LBUFFER - $#token ))]}"
-	[[ -z "$before" ]] && command_position=1
-	(( command_position )) || _zsh_tree_autosuggest_buffer_command_is_valid || return
+	if [[ "$raw_token" == '~' || "$raw_token" == '~/'* ]]; then
+		dirs=( "$HOME" )
+		values=( '~/' )
+		tilde_root=1
+		[[ "$token" == '~' ]] && token='' || token="${token#\~/}"
+	elif [[ "$token" == /* ]]; then
+		dirs=( / )
+		values=( / )
+		token="${token#/}"
+	else
+		dirs=( . )
+		values=( '' )
+	fi
 
-	for candidate_path in "${candidates[@]}"; do
-		name="${candidate_path:t}"
-		[[ "$name" == "." || "$name" == ".." ]] && continue
-		[[ -z "$base" || "$name" == "$base"* ]] || continue
-		(( command_position )) && [[ ! -x "$candidate_path" ]] && continue
+	segments=( "${(@s:/:)token}" )
+	(( ${#segments} )) || segments=( '' )
+	last=${#segments}
 
-		if [[ "$dir" == "." ]]; then
-			display="$name"
-		else
-			display="${dir%/}/$name"
-		fi
+	for (( index=1; index<=last; index++ )); do
+		segment="${segments[index]}"
+		[[ -z "$segment" && index -lt last ]] && continue
+		next_dirs=()
+		next_values=()
 
-		[[ -d "$candidate_path" ]] && display="$display/"
-		replacement="$before$display$RBUFFER"
-		_zsh_tree_autosuggest_unique_push _ZSH_TREE_AUTOSUGGEST_MAIN_ITEMS "$replacement"
-
-		(( ++count >= ZSH_TREE_AUTOSUGGEST_FILE_LIMIT )) && break
+		# Prefer exact matches, then prefixes, then matches inside the name.
+		for rank in 1 2 3; do
+			for (( dir_index=1; dir_index<=${#dirs}; dir_index++ )); do
+				if [[ "$segment" == . || "$segment" == .. ]]; then
+					candidates=( "${dirs[dir_index]}/$segment" )
+				else
+					# Filter with Zsh's native glob before ranking to avoid walking
+					# unrelated names in large directories. The quoted segment is literal.
+					candidates=( "${dirs[dir_index]}"/(#i)*"$segment"*(N) "${dirs[dir_index]}"/(#i).*"$segment"*(N) )
+				fi
+				for candidate in "${candidates[@]}"; do
+					name="${candidate:t}"
+					[[ "$name" == . || "$name" == .. ]] && [[ "$segment" != "$name" ]] && continue
+					[[ "${(L)name}" == *"${(L)segment}"* ]] || continue
+					if [[ "${(L)name}" == "${(L)segment}" ]]; then
+						(( rank == 1 )) || continue
+					elif [[ "${(L)name}" == "${(L)segment}"* ]]; then
+						(( rank == 2 )) || continue
+					else
+						(( rank == 3 )) || continue
+					fi
+					if (( index < last || directories_only )); then
+						[[ -d "$candidate" ]] || continue
+					elif (( command_position )); then
+						[[ -x "$candidate" ]] || continue
+					fi
+					display="${values[dir_index]}$name"
+					if (( index < last )); then
+						next_dirs+=( "$candidate" )
+						next_values+=( "$display/" )
+					else
+						[[ -d "$candidate" ]] && display+="/"
+						# Keep tilde expansion but quote the remaining path as shell data.
+						_zsh_tree_autosuggest_quote_path "$display" "$tilde_root"
+						escaped="$REPLY"
+						_zsh_tree_autosuggest_unique_push _ZSH_TREE_AUTOSUGGEST_MAIN_ITEMS "$before$escaped$RBUFFER"
+						next_values+=( "$display" )
+					fi
+					(( ${#next_values} >= limit )) && break 3
+				done
+			done
+		done
+		(( index == last )) && return
+		dirs=( "${next_dirs[@]}" )
+		values=( "${next_values[@]}" )
+		(( ${#dirs} )) || return
 	done
 }
 
@@ -576,6 +661,7 @@ _zsh_tree_autosuggest_collect_cd_tree_dir() {
 	local -i depth="$3"
 	local -i max_depth="$4"
 	local value_prefix="$5"
+	local tilde_root="$6"
 	local candidate_path name connector child_prefix display
 	local -a candidates
 	local -i index total
@@ -604,10 +690,11 @@ _zsh_tree_autosuggest_collect_cd_tree_dir() {
 		display="$name"
 		[[ -d "$candidate_path" ]] && display="$display/"
 		_ZSH_TREE_AUTOSUGGEST_LS_TREE_ITEMS+=( "$prefix$connector$display" )
-		_ZSH_TREE_AUTOSUGGEST_LS_TREE_VALUES+=( "cd $value_prefix$name/" )
+		_zsh_tree_autosuggest_quote_path "$value_prefix$name/" "$tilde_root"
+		_ZSH_TREE_AUTOSUGGEST_LS_TREE_VALUES+=( "cd $REPLY" )
 
 		if [[ -d "$candidate_path" ]]; then
-			_zsh_tree_autosuggest_collect_cd_tree_dir "$candidate_path" "$child_prefix" $(( depth + 1 )) "$max_depth" "$value_prefix$name/"
+			_zsh_tree_autosuggest_collect_cd_tree_dir "$candidate_path" "$child_prefix" $(( depth + 1 )) "$max_depth" "$value_prefix$name/" "$tilde_root"
 		fi
 	done
 }
@@ -622,8 +709,9 @@ _zsh_tree_autosuggest_collect_cd_tree_context() {
 	[[ "${tokens[1]}" == cd ]] || return 1
 	(( ${#tokens} <= 2 )) || return 1
 
-	arg="${tokens[2]}"
-	[[ "$arg" == -* ]] && return 1
+	_zsh_tree_autosuggest_unquote_token "${tokens[2]}"
+	arg="$REPLY"
+	[[ "$arg" == -* || "$arg" == *$'\n'* ]] && return 1
 
 	if [[ -z "$arg" ]]; then
 		root_dir="."
@@ -631,11 +719,13 @@ _zsh_tree_autosuggest_collect_cd_tree_context() {
 		value_prefix=""
 	else
 		root_dir="$arg"
+		[[ "${tokens[2]}" == '~' ]] && root_dir="$HOME"
+		[[ "${tokens[2]}" == '~/'* ]] && root_dir="$HOME/${arg#\~/}"
 		root_label="$arg"
 		value_prefix="${arg%/}/"
 	fi
 
-	[[ -d "${~root_dir}" ]] || return 1
+	[[ -d "$root_dir" ]] || return 1
 	print -r -- "$root_dir"$'\n'"$root_label"$'\n'"$value_prefix"
 }
 
@@ -644,7 +734,8 @@ _zsh_tree_autosuggest_collect_cd_tree() {
 	local -i depth="$ZSH_TREE_AUTOSUGGEST_LS_TREE_DEPTH"
 	local -i limit="$ZSH_TREE_AUTOSUGGEST_LS_TREE_LIMIT"
 	local root_dir root_label value_prefix
-	local -a context
+	local -a context tokens
+	local -i tilde_root=0
 
 	_ZSH_TREE_AUTOSUGGEST_LS_TREE_ITEMS=()
 	_ZSH_TREE_AUTOSUGGEST_LS_TREE_VALUES=()
@@ -658,10 +749,13 @@ _zsh_tree_autosuggest_collect_cd_tree() {
 	root_dir="${context[1]}"
 	root_label="${context[2]}"
 	value_prefix="${context[3]}"
+	tokens=( ${(z)BUFFER} )
+	[[ "${tokens[2]}" == '~' || "${tokens[2]}" == '~/'* ]] && tilde_root=1
 
 	_ZSH_TREE_AUTOSUGGEST_LS_TREE_ITEMS+=( "$root_label" )
-	_ZSH_TREE_AUTOSUGGEST_LS_TREE_VALUES+=( "${value_prefix:+cd $value_prefix}" )
-	_zsh_tree_autosuggest_collect_cd_tree_dir "$root_dir" "" 1 "$depth" "$value_prefix"
+	_zsh_tree_autosuggest_quote_path "$value_prefix" "$tilde_root"
+	_ZSH_TREE_AUTOSUGGEST_LS_TREE_VALUES+=( "${value_prefix:+cd $REPLY}" )
+	_zsh_tree_autosuggest_collect_cd_tree_dir "$root_dir" "" 1 "$depth" "$value_prefix" "$tilde_root"
 }
 
 _zsh_tree_autosuggest_collect_main() {
@@ -673,7 +767,6 @@ _zsh_tree_autosuggest_collect_main() {
 
 	_zsh_tree_autosuggest_collect_snippets
 	_zsh_tree_autosuggest_collect_cd_tree
-	(( ${#_ZSH_TREE_AUTOSUGGEST_LS_TREE_ITEMS} )) && return
 	_zsh_tree_autosuggest_collect_history
 	_zsh_tree_autosuggest_collect_files
 }
@@ -688,7 +781,7 @@ _zsh_tree_autosuggest_collect_snippets() {
 	for (( index=1; index<=${#_ZSH_TREE_AUTOSUGGEST_CUSTOM_SNIPPET_TRIGGERS}; index++ )); do
 		trigger="${_ZSH_TREE_AUTOSUGGEST_CUSTOM_SNIPPET_TRIGGERS[index]}"
 		command="${_ZSH_TREE_AUTOSUGGEST_CUSTOM_SNIPPET_COMMANDS[index]}"
-		[[ "$BUFFER" == "$trigger" && "$command" != "$BUFFER" ]] || continue
+		[[ "${(L)BUFFER}" == "${(L)trigger}" && "$command" != "$BUFFER" ]] || continue
 		_ZSH_TREE_AUTOSUGGEST_SNIPPET_ITEMS+=( "$command" )
 	done
 }
@@ -707,8 +800,8 @@ _zsh_tree_autosuggest_collect_tab_commands() {
 	names=( ${(k)commands} ${(k)builtins} ${(k)aliases} ${(k)functions} )
 
 	for name in "${(@on)names}"; do
-		[[ "$name" == "$token"* && "$name" != "$token" ]] || continue
-		_zsh_tree_autosuggest_unique_push _ZSH_TREE_AUTOSUGGEST_TAB_ITEMS "$before$name$RBUFFER"
+		[[ "${(L)name}" == "${(L)token}"* && "$name" != "$token" ]] || continue
+		_zsh_tree_autosuggest_unique_push _ZSH_TREE_AUTOSUGGEST_TAB_ITEMS "$before${(q)name}$RBUFFER"
 		(( ++count >= ZSH_TREE_AUTOSUGGEST_FILE_LIMIT )) && break
 	done
 }
@@ -744,6 +837,8 @@ _zsh_tree_autosuggest_collect_git_branches() {
 	esac
 
 	[[ -z "$prefix" || "$BUFFER" != *[[:space:]] ]] || return 1
+	_zsh_tree_autosuggest_unquote_token "$prefix"
+	prefix="$REPLY"
 	[[ "$limit" == <-> ]] || limit=50
 	(( limit > 0 )) || return 1
 
@@ -752,9 +847,9 @@ _zsh_tree_autosuggest_collect_git_branches() {
 
 	for branch in "${local_branches[@]}"; do
 		[[ -n "$branch" ]] || continue
-		[[ -z "$prefix" || "$branch" == "$prefix"* ]] || continue
+		[[ -z "$prefix" || "${(L)branch}" == "${(L)prefix}"* ]] || continue
 		seen[$branch]=1
-		_zsh_tree_autosuggest_unique_push _ZSH_TREE_AUTOSUGGEST_TAB_ITEMS "$suggestion_prefix $branch"
+		_zsh_tree_autosuggest_unique_push _ZSH_TREE_AUTOSUGGEST_TAB_ITEMS "$suggestion_prefix ${(q)branch}"
 		(( ++count >= limit )) && return 0
 	done
 
@@ -763,10 +858,10 @@ _zsh_tree_autosuggest_collect_git_branches() {
 		[[ "$branch" == origin/* ]] || continue
 		name="${branch#origin/}"
 		[[ -n "$name" ]] || continue
-		[[ -z "$prefix" || "$name" == "$prefix"* ]] || continue
+		[[ -z "$prefix" || "${(L)name}" == "${(L)prefix}"* ]] || continue
 		(( ${+seen[$name]} )) && continue
 		seen[$name]=1
-		_zsh_tree_autosuggest_unique_push _ZSH_TREE_AUTOSUGGEST_TAB_ITEMS "$suggestion_prefix $name"
+		_zsh_tree_autosuggest_unique_push _ZSH_TREE_AUTOSUGGEST_TAB_ITEMS "$suggestion_prefix ${(q)name}"
 		(( ++count >= limit )) && return 0
 	done
 
@@ -848,6 +943,7 @@ _zsh_tree_autosuggest_build_entries() {
 
 	for item in "${_ZSH_TREE_AUTOSUGGEST_MAIN_ITEMS[@]}"; do
 		_zsh_tree_autosuggest_line_command_is_rejected "$item" && continue
+		(( ${_ZSH_TREE_AUTOSUGGEST_LS_TREE_VALUES[(Ie)$item]} )) && continue
 		main_items+=( "$item" )
 	done
 
@@ -1146,7 +1242,20 @@ _zsh_tree_autosuggest_accept_next_word() {
 	fi
 
 	suggestion="${_ZSH_TREE_AUTOSUGGEST_ENTRY_VALUE[_ZSH_TREE_AUTOSUGGEST_SELECTED]}"
-	[[ -n "$suggestion" && "$suggestion" == "$BUFFER"* && "$suggestion" != "$BUFFER" ]] || return 1
+	[[ -n "$suggestion" && "$suggestion" != "$BUFFER" ]] || return 1
+	if [[ "$suggestion" != "$BUFFER"* ]]; then
+		if [[ "${(L)suggestion}" == "${(L)BUFFER}"* ]]; then
+			BUFFER="${suggestion[1,$#BUFFER]}"
+			if [[ "$suggestion" == "$BUFFER" ]]; then
+				CURSOR=$#BUFFER
+				_zsh_tree_autosuggest_clear
+				return 0
+			fi
+		else
+			_zsh_tree_autosuggest_accept
+			return $?
+		fi
+	fi
 
 	remainder="${suggestion[$(( $#BUFFER + 1 )),-1]}"
 	len="$#remainder"

@@ -16,7 +16,8 @@
     "git commit -m \""
   ],
   "rejectedCommandResponsePatterns": [
-    "command not found"
+    "command not found",
+    "is not a git command. See 'git --help'."
   ],
   "customSnippets": [
     {
